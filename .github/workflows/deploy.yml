@@ -1,0 +1,114 @@
+name: Build and deploy to EC2
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Build backend
+        working-directory: backend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Start PostgreSQL (pre-installed on the runner)
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE USER horizon WITH PASSWORD 'horizon';" -c "CREATE DATABASE horizon OWNER horizon;"
+
+      - name: Smoke test API against Postgres
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://horizon:horizon@localhost:5432/horizon
+          JWT_SECRET: ci-secret
+          ADMIN_PASSWORD: CiPass123!
+        run: |
+          node dist/index.js > api.log 2>&1 &
+          for i in $(seq 1 20); do curl -fsS localhost:4000/api/health && break || sleep 2; done
+          TOKEN=$(curl -fsS -X POST localhost:4000/api/auth/login -H 'Content-Type: application/json' \
+            -d '{"email":"admin@horizon.local","password":"CiPass123!"}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).token')
+          curl -fsS localhost:4000/api/dashboard -H "Authorization: Bearer $TOKEN" > /dev/null
+          curl -fsS localhost:4000/api/leases -H "Authorization: Bearer $TOKEN" > /dev/null
+          echo "Smoke test passed"; cat api.log
+
+      - name: Package release
+        run: |
+          mkdir -p release/backend release/frontend
+          cp -r backend/dist backend/package.json backend/package-lock.json release/backend/
+          cp -r frontend/dist release/frontend/
+          cp deploy/release.sh release/
+          tar -czf horizon-release.tgz -C release .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-release
+          path: horizon-release.tgz
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check deployment secrets
+        id: check
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          if [ -z "$EC2_HOST" ]; then
+            echo "EC2_HOST secret not set - skipping deploy. Add EC2_HOST, EC2_USER and EC2_SSH_KEY in repo Settings > Secrets > Actions."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          name: horizon-release
+
+      - name: Set up SSH key
+        if: steps.check.outputs.skip != 'true'
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Copy release to EC2 and switch over
+        if: steps.check.outputs.skip != 'true'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          SSH="ssh -i ~/.ssh/ec2.pem -o ServerAliveInterval=30 $EC2_USER@$EC2_HOST"
+          scp -i ~/.ssh/ec2.pem horizon-release.tgz "$EC2_USER@$EC2_HOST:/tmp/horizon-release.tgz"
+          $SSH "mkdir -p /tmp/horizon-unpack && tar -xzf /tmp/horizon-release.tgz -C /tmp/horizon-unpack ./release.sh && bash /tmp/horizon-unpack/release.sh /tmp/horizon-release.tgz ${{ github.sha }} && rm -rf /tmp/horizon-unpack"

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.log
+*.pem
+.DS_Store
+release/
+horizon-release.tgz
